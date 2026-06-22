@@ -1,0 +1,266 @@
+use crate::scan::{self, Emulator, Kind, Session};
+use crate::{actions, windows};
+use std::collections::HashSet;
+use std::sync::mpsc::{channel, Receiver};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// egui 默认无 CJK 字形 → 装系统中文字体作 Proportional/Monospace 回退，解决中文乱码。
+pub fn install_cjk_font(ctx: &egui::Context) {
+    const CANDIDATES: &[&str] = &[
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+        "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+        "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
+    ];
+    for path in CANDIDATES {
+        if let Ok(bytes) = std::fs::read(path) {
+            let mut fonts = egui::FontDefinitions::default();
+            fonts.font_data.insert(
+                "cjk".to_owned(),
+                std::sync::Arc::new(egui::FontData::from_owned(bytes)),
+            );
+            for fam in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+                fonts.families.entry(fam).or_default().push("cjk".to_owned());
+            }
+            ctx.set_fonts(fonts);
+            return;
+        }
+    }
+}
+
+#[derive(PartialEq)]
+enum Filter {
+    All,
+    Agents,
+    Idle,
+}
+
+pub struct App {
+    sessions: Vec<Session>,
+    selected: HashSet<i32>, // leader_pid 集合
+    search: String,
+    filter: Filter,
+    status: String,
+    closing: Option<Receiver<Vec<(i32, Result<(), String>)>>>,
+}
+
+fn hz() -> u64 {
+    let v = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+    if v > 0 { v as u64 } else { 100 }
+}
+
+fn now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn kind_label(k: Kind) -> &'static str {
+    match k {
+        Kind::ClaudeCode => "✳ Claude",
+        Kind::Codex => "◆ Codex",
+        Kind::IdleShell => "· 空 shell",
+        Kind::OtherProc => "» 其他",
+    }
+}
+
+fn emu_label(e: Emulator) -> &'static str {
+    match e {
+        Emulator::Kitty => "kitty",
+        Emulator::GnomeTerminal => "gnome-terminal",
+        Emulator::Terminator => "terminator",
+        Emulator::Other => "?",
+    }
+}
+
+fn fmt_age(secs: u64) -> String {
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        format!("{}m", secs / 60)
+    } else {
+        format!("{}h", secs / 3600)
+    }
+}
+
+impl App {
+    pub fn new() -> Self {
+        let mut app = App {
+            sessions: Vec::new(),
+            selected: HashSet::new(),
+            search: String::new(),
+            filter: Filter::All,
+            status: String::new(),
+            closing: None,
+        };
+        app.refresh();
+        app
+    }
+
+    fn refresh(&mut self) {
+        self.sessions = scan::enumerate(std::path::Path::new("/proc"), hz(), now_unix());
+        // 排序：agent 在前、空闲在后，同组按 pts
+        self.sessions.sort_by(|a, b| {
+            let rank = |k: Kind| match k {
+                Kind::ClaudeCode => 0,
+                Kind::Codex => 1,
+                Kind::OtherProc => 2,
+                Kind::IdleShell => 3,
+            };
+            rank(a.kind).cmp(&rank(b.kind)).then(a.pts.cmp(&b.pts))
+        });
+        // 预选空 shell
+        self.selected = self
+            .sessions
+            .iter()
+            .filter(|s| s.kind == Kind::IdleShell)
+            .map(|s| s.leader_pid)
+            .collect();
+    }
+
+    fn visible(&self) -> Vec<&Session> {
+        let q = self.search.to_lowercase();
+        self.sessions
+            .iter()
+            .filter(|s| {
+                let pass_filter = match self.filter {
+                    Filter::All => true,
+                    Filter::Agents => matches!(s.kind, Kind::ClaudeCode | Kind::Codex),
+                    Filter::Idle => s.kind == Kind::IdleShell,
+                };
+                let pass_search = q.is_empty()
+                    || s.cwd.to_string_lossy().to_lowercase().contains(&q)
+                    || s.cmdline.to_lowercase().contains(&q);
+                pass_filter && pass_search
+            })
+            .collect()
+    }
+
+    fn start_close(&mut self) {
+        let pids: Vec<i32> = self.selected.iter().copied().collect();
+        if pids.is_empty() {
+            return;
+        }
+        let n = pids.len();
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(actions::close(&pids));
+        });
+        self.closing = Some(rx);
+        self.status = format!("关闭 {n} 个会话中…");
+    }
+}
+
+impl eframe::App for App {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // 轮询后台关闭结果
+        if let Some(rx) = &self.closing {
+            if let Ok(res) = rx.try_recv() {
+                let ok = res.iter().filter(|(_, r)| r.is_ok()).count();
+                self.status = format!("已关闭 {ok}/{} 个", res.len());
+                self.closing = None;
+                self.refresh();
+            } else {
+                ctx.request_repaint();
+            }
+        }
+
+        let counts = (
+            self.sessions.iter().filter(|s| s.kind == Kind::ClaudeCode).count(),
+            self.sessions.iter().filter(|s| s.kind == Kind::Codex).count(),
+            self.sessions.iter().filter(|s| s.kind == Kind::IdleShell).count(),
+        );
+
+        egui::TopBottomPanel::top("top").show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.heading("termctl");
+                ui.label(format!(
+                    "{} claude · {} codex · {} 空 shell",
+                    counts.0, counts.1, counts.2
+                ));
+                if ui.button("刷新").clicked() {
+                    self.refresh();
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut self.filter, Filter::All, "全部");
+                ui.selectable_value(&mut self.filter, Filter::Agents, "Agent");
+                ui.selectable_value(&mut self.filter, Filter::Idle, "空闲");
+                ui.label("🔍");
+                ui.text_edit_singleline(&mut self.search);
+            });
+        });
+
+        egui::TopBottomPanel::bottom("bottom").show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(format!("已选 {} 个", self.selected.len()));
+                let busy = self.closing.is_some();
+                let btn = egui::Button::new(
+                    egui::RichText::new("关闭选中").color(egui::Color32::WHITE),
+                )
+                .fill(egui::Color32::DARK_RED);
+                if ui
+                    .add_enabled(!busy && !self.selected.is_empty(), btn)
+                    .clicked()
+                {
+                    self.start_close();
+                }
+                if !self.status.is_empty() {
+                    ui.label(&self.status);
+                }
+            });
+        });
+
+        egui::CentralPanel::default().show(ctx, |ui| {
+            // 先收集渲染所需数据，避免对 self 的借用冲突
+            let rows: Vec<(i32, bool, String, String, String, String, String)> = self
+                .visible()
+                .iter()
+                .map(|s| {
+                    (
+                        s.leader_pid,
+                        self.selected.contains(&s.leader_pid),
+                        kind_label(s.kind).to_string(),
+                        s.pts.clone(),
+                        s.cwd.to_string_lossy().to_string(),
+                        emu_label(s.emulator).to_string(),
+                        fmt_age(s.age_secs),
+                    )
+                })
+                .collect();
+
+            let mut focus_pid: Option<i32> = None;
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                for (pid, mut checked, kind, pts, cwd, emu, age) in rows {
+                    ui.horizontal(|ui| {
+                        if ui.checkbox(&mut checked, "").changed() {
+                            if checked {
+                                self.selected.insert(pid);
+                            } else {
+                                self.selected.remove(&pid);
+                            }
+                        }
+                        ui.label(kind);
+                        ui.monospace(&pts);
+                        ui.label(&cwd);
+                        ui.weak(&emu);
+                        ui.weak(&age);
+                        if ui.small_button("跳转").clicked() {
+                            focus_pid = Some(pid);
+                        }
+                    });
+                }
+            });
+
+            if let Some(pid) = focus_pid {
+                if let Some(s) = self.sessions.iter().find(|s| s.leader_pid == pid) {
+                    match windows::focus_session(s) {
+                        Ok(()) => self.status = format!("已聚焦 {}", s.pts),
+                        Err(e) => self.status = format!("跳转失败：{e}"),
+                    }
+                }
+            }
+        });
+    }
+}

@@ -1,0 +1,20 @@
+[package]
+name = "termctl"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "termctl"
+path = "src/lib.rs"
+
+[[bin]]
+name = "termctl"
+path = "src/main.rs"
+
+[dependencies]
+eframe = "0.33.3"
+egui = "0.33.3"
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"
