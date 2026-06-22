@@ -185,8 +185,9 @@ impl App {
         }
     }
 
-    /// 渲染一栏会话列表；点"跳转"则写入 focus_pid。
+    /// 渲染一栏会话列表。勾选框只管选择；行主体整块可点击 → 跳转聚焦。
     fn render_list(&mut self, ui: &mut egui::Ui, rows: Vec<Row>, focus_pid: &mut Option<i32>) {
+        let accent = self.theme.accent;
         for r in rows {
             let mut checked = self.selected.contains(&r.pid);
             ui.horizontal(|ui| {
@@ -197,16 +198,29 @@ impl App {
                         self.selected.remove(&r.pid);
                     }
                 }
-                ui.label(&r.kind);
-                ui.monospace(&r.pts);
-                ui.label(&r.cwd);
-                ui.weak(&r.emu);
-                ui.weak(&r.age);
-                if r.near {
-                    ui.weak("↳");
-                }
-                if ui.small_button("跳转").clicked() {
+                // 行主体：只放静态 label（无交互子控件），整块 interact 成跳转点击区
+                let body = ui
+                    .scope(|ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.label(&r.kind);
+                        ui.monospace(&r.pts);
+                        ui.label(&r.cwd);
+                        ui.weak(&r.emu);
+                        ui.weak(&r.age);
+                        if r.near {
+                            ui.weak("↳");
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.colored_label(accent, "跳转 ↗");
+                        });
+                    })
+                    .response
+                    .interact(egui::Sense::click());
+                if body.clicked() {
                     *focus_pid = Some(r.pid);
+                }
+                if body.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                 }
             });
         }
