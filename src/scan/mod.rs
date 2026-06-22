@@ -26,6 +26,28 @@ pub struct Session {
     pub kind: Kind,
     pub cmdline: String,
     pub age_secs: u64,
+    /// 空闲 shell 是否和某个 agent 在同一模拟器/同一项目目录（伴随 shell，不应被当作可清理）。
+    pub near_agent: bool,
+}
+
+/// 标记"伴随 agent 的空闲 shell"：同一模拟器（非容器 Other）、cwd 等于或位于某 agent 的 cwd 之下。
+/// 这是对"同一个 tab"的稳健近似——同项目即放过，宁可少关不误关。
+pub fn flag_agent_companions(sessions: &mut [Session]) {
+    let agents: Vec<(Emulator, PathBuf)> = sessions
+        .iter()
+        .filter(|s| matches!(s.kind, Kind::ClaudeCode | Kind::Codex))
+        .map(|s| (s.emulator, s.cwd.clone()))
+        .collect();
+    for s in sessions.iter_mut() {
+        if s.kind != Kind::IdleShell {
+            continue;
+        }
+        s.near_agent = agents.iter().any(|(emu, acwd)| {
+            *emu == s.emulator
+                && *emu != Emulator::Other
+                && (s.cwd == *acwd || s.cwd.starts_with(acwd))
+        });
+    }
 }
 
 fn find_emulator(stats: &HashMap<i32, ProcStat>, start: i32) -> (Emulator, i32) {
@@ -110,6 +132,7 @@ pub fn enumerate(proc_root: &Path, hz: u64, now_unix: u64) -> Vec<Session> {
             kind,
             cmdline,
             age_secs,
+            near_agent: false,
         });
     }
     sessions
@@ -159,5 +182,37 @@ mod tests {
         let idle = s.iter().find(|x| x.pts == "pts/5").unwrap();
         assert_eq!(idle.kind, Kind::IdleShell);
         assert_eq!(idle.leader_pid, 400);
+    }
+
+    fn mk(pts: &str, kind: Kind, emu: Emulator, cwd: &str) -> Session {
+        Session {
+            pts: pts.into(),
+            leader_pid: 0,
+            fg_pid: 0,
+            cwd: PathBuf::from(cwd),
+            emulator: emu,
+            emu_pid: 0,
+            kind,
+            cmdline: String::new(),
+            age_secs: 0,
+            near_agent: false,
+        }
+    }
+
+    #[test]
+    fn flags_idle_shells_sharing_agent_project() {
+        let mut v = vec![
+            mk("pts/4", Kind::ClaudeCode, Emulator::Kitty, "/proj/a"),
+            mk("pts/5", Kind::IdleShell, Emulator::Kitty, "/proj/a"),       // 同目录 → 伴随
+            mk("pts/6", Kind::IdleShell, Emulator::Kitty, "/proj/a/sub"),   // 子目录 → 伴随
+            mk("pts/7", Kind::IdleShell, Emulator::Kitty, "/proj/b"),       // 无关 → 不伴随
+            mk("pts/8", Kind::IdleShell, Emulator::Terminator, "/proj/a"),  // 不同模拟器 → 不伴随
+        ];
+        flag_agent_companions(&mut v);
+        let near = |pts: &str| v.iter().find(|s| s.pts == pts).unwrap().near_agent;
+        assert!(near("pts/5"));
+        assert!(near("pts/6"));
+        assert!(!near("pts/7"));
+        assert!(!near("pts/8"));
     }
 }

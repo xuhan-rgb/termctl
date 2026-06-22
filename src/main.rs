@@ -6,13 +6,15 @@ fn main() -> eframe::Result<()> {
         list_sessions();
         return Ok(());
     }
+    let theme = termctl::theme::load();
     let opts = eframe::NativeOptions::default();
     eframe::run_native(
         "termctl",
         opts,
-        Box::new(|cc| {
+        Box::new(move |cc| {
             termctl::app::install_cjk_font(&cc.egui_ctx);
-            Ok(Box::new(App::new()))
+            termctl::theme::apply(&theme, &cc.egui_ctx);
+            Ok(Box::new(App::new(theme)))
         }),
     )
 }
@@ -28,6 +30,7 @@ fn list_sessions() {
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let mut sessions = termctl::scan::enumerate(std::path::Path::new("/proc"), hz, now);
+    termctl::scan::flag_agent_companions(&mut sessions);
     sessions.sort_by(|a, b| a.pts.cmp(&b.pts));
     println!(
         "{:<8} {:<7} {:<7} {:<14} {:>6}  {}",
@@ -37,6 +40,7 @@ fn list_sessions() {
         let kind = match s.kind {
             termctl::scan::Kind::ClaudeCode => "claude",
             termctl::scan::Kind::Codex => "codex",
+            termctl::scan::Kind::IdleShell if s.near_agent => "idle~",
             termctl::scan::Kind::IdleShell => "idle",
             termctl::scan::Kind::OtherProc => "other",
         };

@@ -1,4 +1,5 @@
 use crate::scan::{self, Emulator, Kind, Session};
+use crate::theme::Theme;
 use crate::{actions, windows};
 use std::collections::HashSet;
 use std::sync::mpsc::{channel, Receiver};
@@ -42,6 +43,7 @@ pub struct App {
     filter: Filter,
     status: String,
     closing: Option<Receiver<Vec<(i32, Result<(), String>)>>>,
+    theme: Theme,
 }
 
 fn hz() -> u64 {
@@ -85,7 +87,7 @@ fn fmt_age(secs: u64) -> String {
 }
 
 impl App {
-    pub fn new() -> Self {
+    pub fn new(theme: Theme) -> Self {
         let mut app = App {
             sessions: Vec::new(),
             selected: HashSet::new(),
@@ -93,6 +95,7 @@ impl App {
             filter: Filter::All,
             status: String::new(),
             closing: None,
+            theme,
         };
         app.refresh();
         app
@@ -100,6 +103,8 @@ impl App {
 
     fn refresh(&mut self) {
         self.sessions = scan::enumerate(std::path::Path::new("/proc"), hz(), now_unix());
+        // 标记"伴随 agent 的空闲 shell"（同模拟器同项目目录），避免误关
+        scan::flag_agent_companions(&mut self.sessions);
         // 排序：agent 在前、空闲在后，同组按 pts
         self.sessions.sort_by(|a, b| {
             let rank = |k: Kind| match k {
@@ -110,11 +115,11 @@ impl App {
             };
             rank(a.kind).cmp(&rank(b.kind)).then(a.pts.cmp(&b.pts))
         });
-        // 预选空 shell
+        // 预选空 shell —— 但放过伴随 agent 的那些
         self.selected = self
             .sessions
             .iter()
-            .filter(|s| s.kind == Kind::IdleShell)
+            .filter(|s| s.kind == Kind::IdleShell && !s.near_agent)
             .map(|s| s.leader_pid)
             .collect();
     }
@@ -199,7 +204,7 @@ impl eframe::App for App {
                 let btn = egui::Button::new(
                     egui::RichText::new("关闭选中").color(egui::Color32::WHITE),
                 )
-                .fill(egui::Color32::DARK_RED);
+                .fill(self.theme.danger);
                 if ui
                     .add_enabled(!busy && !self.selected.is_empty(), btn)
                     .clicked()
@@ -214,40 +219,53 @@ impl eframe::App for App {
 
         egui::CentralPanel::default().show(ctx, |ui| {
             // 先收集渲染所需数据，避免对 self 的借用冲突
-            let rows: Vec<(i32, bool, String, String, String, String, String)> = self
+            struct Row {
+                pid: i32,
+                checked: bool,
+                near: bool,
+                kind: String,
+                pts: String,
+                cwd: String,
+                emu: String,
+                age: String,
+            }
+            let rows: Vec<Row> = self
                 .visible()
                 .iter()
-                .map(|s| {
-                    (
-                        s.leader_pid,
-                        self.selected.contains(&s.leader_pid),
-                        kind_label(s.kind).to_string(),
-                        s.pts.clone(),
-                        s.cwd.to_string_lossy().to_string(),
-                        emu_label(s.emulator).to_string(),
-                        fmt_age(s.age_secs),
-                    )
+                .map(|s| Row {
+                    pid: s.leader_pid,
+                    checked: self.selected.contains(&s.leader_pid),
+                    near: s.near_agent,
+                    kind: kind_label(s.kind).to_string(),
+                    pts: s.pts.clone(),
+                    cwd: s.cwd.to_string_lossy().to_string(),
+                    emu: emu_label(s.emulator).to_string(),
+                    age: fmt_age(s.age_secs),
                 })
                 .collect();
 
             let mut focus_pid: Option<i32> = None;
             egui::ScrollArea::vertical().show(ui, |ui| {
-                for (pid, mut checked, kind, pts, cwd, emu, age) in rows {
+                for r in rows {
+                    let mut checked = r.checked;
                     ui.horizontal(|ui| {
                         if ui.checkbox(&mut checked, "").changed() {
                             if checked {
-                                self.selected.insert(pid);
+                                self.selected.insert(r.pid);
                             } else {
-                                self.selected.remove(&pid);
+                                self.selected.remove(&r.pid);
                             }
                         }
-                        ui.label(kind);
-                        ui.monospace(&pts);
-                        ui.label(&cwd);
-                        ui.weak(&emu);
-                        ui.weak(&age);
+                        ui.label(r.kind);
+                        ui.monospace(&r.pts);
+                        ui.label(&r.cwd);
+                        ui.weak(&r.emu);
+                        ui.weak(&r.age);
+                        if r.near {
+                            ui.weak("↳agent区");
+                        }
                         if ui.small_button("跳转").clicked() {
-                            focus_pid = Some(pid);
+                            focus_pid = Some(r.pid);
                         }
                     });
                 }
