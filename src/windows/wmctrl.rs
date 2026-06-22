@@ -69,22 +69,36 @@ pub fn focus_session(session: &Session) -> Result<(), String> {
     if wins.is_empty() {
         return Err("无法定位窗口".into());
     }
-    // 多窗口时按 cwd 匹配标题选对窗口；单窗口或匹配失败则用第一个
+    // 单窗口：直接用它（kitty 等多标签共用一窗，至少把窗口提到前台）。
+    // 多窗口：按 cwd 匹配标题选对窗口；匹配不到则不乱跳，明确告知无法精准定位。
     let target = if wins.len() == 1 {
         &wins[0]
     } else {
         let home = std::env::var("HOME").unwrap_or_default();
         let cwd = session.cwd.to_string_lossy();
-        match_window_by_cwd(&wins, &cwd, &home).unwrap_or(&wins[0])
+        match match_window_by_cwd(&wins, &cwd, &home) {
+            Some(w) => w,
+            None => {
+                return Err(format!(
+                    "无法精准定位（{} 个同类窗口，标题不含本目录，多为多标签/任务名）",
+                    wins.len()
+                ));
+            }
+        }
     };
-    let status = Command::new("wmctrl")
-        .args(["-ia", &target.id])
+    // xdotool windowactivate 带真实时间戳 + --sync，比 wmctrl 的 CurrentTime=0 更稳，
+    // 不易被 Mutter 焦点抢占保护拦截。xdotool 需十进制窗口 id。
+    let dec = i64::from_str_radix(target.id.trim_start_matches("0x"), 16)
+        .map(|n| n.to_string())
+        .unwrap_or_else(|_| target.id.clone());
+    let status = Command::new("xdotool")
+        .args(["windowactivate", "--sync", &dec])
         .status()
-        .map_err(|e| format!("wmctrl 聚焦失败: {e}"))?;
+        .map_err(|e| format!("xdotool 不可用: {e}"))?;
     if status.success() {
         Ok(())
     } else {
-        Err("wmctrl 聚焦返回非零".into())
+        Err("窗口聚焦失败".into())
     }
 }
 
