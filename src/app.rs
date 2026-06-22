@@ -185,12 +185,16 @@ impl App {
         }
     }
 
-    /// 渲染一栏会话列表。勾选框只管选择；行主体整块可点击 → 跳转聚焦。
+    /// 渲染一栏会话列表。勾选框只管选择；行主体满宽可点击 → 跳转聚焦；鼠标悬停整行高亮。
     fn render_list(&mut self, ui: &mut egui::Ui, rows: Vec<Row>, focus_pid: &mut Option<i32>) {
         let accent = self.theme.accent;
+        let hover_fill =
+            egui::Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 52);
         for r in rows {
             let mut checked = self.selected.contains(&r.pid);
-            ui.horizontal(|ui| {
+            // 预留一个绘制槽位：高亮回填到这里 → 位于后续内容之下，不挡文字
+            let bg_slot = ui.painter().add(egui::Shape::Noop);
+            let inner = ui.horizontal(|ui| {
                 if ui.checkbox(&mut checked, "").changed() {
                     if checked {
                         self.selected.insert(r.pid);
@@ -219,10 +223,20 @@ impl App {
                 if body.clicked() {
                     *focus_pid = Some(r.pid);
                 }
-                if body.hovered() {
-                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                }
             });
+            // 整行矩形（铺满本栏宽度），鼠标悬停时回填高亮 + 手型光标
+            let row = inner.response.rect;
+            let full = egui::Rect::from_min_max(
+                egui::pos2(ui.max_rect().left(), row.top()),
+                egui::pos2(ui.max_rect().right(), row.bottom()),
+            );
+            if ui.rect_contains_pointer(full) {
+                ui.painter().set(
+                    bg_slot,
+                    egui::Shape::rect_filled(full, egui::CornerRadius::same(4), hover_fill),
+                );
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
         }
     }
 }
