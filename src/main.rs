@@ -7,7 +7,10 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     }
     let theme = termctl::theme::load();
-    let opts = eframe::NativeOptions::default();
+    let opts = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default().with_inner_size([1120.0, 720.0]),
+        ..Default::default()
+    };
     eframe::run_native(
         "termctl",
         opts,

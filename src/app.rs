@@ -36,6 +36,17 @@ enum Filter {
     Idle,
 }
 
+/// 一行渲染所需的快照（避免渲染时与 self 借用冲突）。
+struct Row {
+    pid: i32,
+    near: bool,
+    kind: String,
+    pts: String,
+    cwd: String,
+    emu: String,
+    age: String,
+}
+
 pub struct App {
     sessions: Vec<Session>,
     selected: HashSet<i32>, // leader_pid 集合
@@ -155,6 +166,51 @@ impl App {
         self.closing = Some(rx);
         self.status = format!("关闭 {n} 个会话中…");
     }
+
+    /// 会话归属：agent 本身 + 伴随它的空闲 shell → 归 "Agent 区"。
+    fn in_agent_zone(s: &Session) -> bool {
+        matches!(s.kind, Kind::ClaudeCode | Kind::Codex)
+            || (s.kind == Kind::IdleShell && s.near_agent)
+    }
+
+    fn to_row(s: &Session) -> Row {
+        Row {
+            pid: s.leader_pid,
+            near: s.near_agent,
+            kind: kind_label(s.kind).to_string(),
+            pts: s.pts.clone(),
+            cwd: s.cwd.to_string_lossy().to_string(),
+            emu: emu_label(s.emulator).to_string(),
+            age: fmt_age(s.age_secs),
+        }
+    }
+
+    /// 渲染一栏会话列表；点"跳转"则写入 focus_pid。
+    fn render_list(&mut self, ui: &mut egui::Ui, rows: Vec<Row>, focus_pid: &mut Option<i32>) {
+        for r in rows {
+            let mut checked = self.selected.contains(&r.pid);
+            ui.horizontal(|ui| {
+                if ui.checkbox(&mut checked, "").changed() {
+                    if checked {
+                        self.selected.insert(r.pid);
+                    } else {
+                        self.selected.remove(&r.pid);
+                    }
+                }
+                ui.label(&r.kind);
+                ui.monospace(&r.pts);
+                ui.label(&r.cwd);
+                ui.weak(&r.emu);
+                ui.weak(&r.age);
+                if r.near {
+                    ui.weak("↳");
+                }
+                if ui.small_button("跳转").clicked() {
+                    *focus_pid = Some(r.pid);
+                }
+            });
+        }
+    }
 }
 
 impl eframe::App for App {
@@ -217,58 +273,50 @@ impl eframe::App for App {
             });
         });
 
-        egui::CentralPanel::default().show(ctx, |ui| {
-            // 先收集渲染所需数据，避免对 self 的借用冲突
-            struct Row {
-                pid: i32,
-                checked: bool,
-                near: bool,
-                kind: String,
-                pts: String,
-                cwd: String,
-                emu: String,
-                age: String,
-            }
-            let rows: Vec<Row> = self
-                .visible()
-                .iter()
-                .map(|s| Row {
-                    pid: s.leader_pid,
-                    checked: self.selected.contains(&s.leader_pid),
-                    near: s.near_agent,
-                    kind: kind_label(s.kind).to_string(),
-                    pts: s.pts.clone(),
-                    cwd: s.cwd.to_string_lossy().to_string(),
-                    emu: emu_label(s.emulator).to_string(),
-                    age: fmt_age(s.age_secs),
-                })
-                .collect();
+        let central = egui::CentralPanel::default()
+            .frame(egui::Frame::central_panel(&ctx.style()).fill(self.theme.bg));
+        central.show(ctx, |ui| {
+            // 先把可见会话拆成两栏：Agent 区 vs 可清理/其他（快照避免借用冲突）
+            let (agent_rows, other_rows): (Vec<Row>, Vec<Row>) = {
+                let vis = self.visible();
+                let agent: Vec<Row> = vis
+                    .iter()
+                    .filter(|s| Self::in_agent_zone(s))
+                    .map(|s| Self::to_row(s))
+                    .collect();
+                let other: Vec<Row> = vis
+                    .iter()
+                    .filter(|s| !Self::in_agent_zone(s))
+                    .map(|s| Self::to_row(s))
+                    .collect();
+                (agent, other)
+            };
+            let (na, no) = (agent_rows.len(), other_rows.len());
+            let accent = self.theme.accent;
 
             let mut focus_pid: Option<i32> = None;
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                for r in rows {
-                    let mut checked = r.checked;
-                    ui.horizontal(|ui| {
-                        if ui.checkbox(&mut checked, "").changed() {
-                            if checked {
-                                self.selected.insert(r.pid);
-                            } else {
-                                self.selected.remove(&r.pid);
-                            }
-                        }
-                        ui.label(r.kind);
-                        ui.monospace(&r.pts);
-                        ui.label(&r.cwd);
-                        ui.weak(&r.emu);
-                        ui.weak(&r.age);
-                        if r.near {
-                            ui.weak("↳agent区");
-                        }
-                        if ui.small_button("跳转").clicked() {
-                            focus_pid = Some(r.pid);
-                        }
+            ui.columns(2, |cols| {
+                cols[0].label(
+                    egui::RichText::new(format!("✳ Agent 区 · {na}"))
+                        .color(accent)
+                        .strong(),
+                );
+                cols[0].separator();
+                egui::ScrollArea::vertical()
+                    .id_salt("agent_col")
+                    .show(&mut cols[0], |ui| {
+                        self.render_list(ui, agent_rows, &mut focus_pid);
                     });
-                }
+
+                cols[1].label(
+                    egui::RichText::new(format!("🧹 可清理 / 其他 · {no}")).strong(),
+                );
+                cols[1].separator();
+                egui::ScrollArea::vertical()
+                    .id_salt("other_col")
+                    .show(&mut cols[1], |ui| {
+                        self.render_list(ui, other_rows, &mut focus_pid);
+                    });
             });
 
             if let Some(pid) = focus_pid {
